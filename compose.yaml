@@ -1,0 +1,34 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: billing_lab
+      POSTGRES_PASSWORD: local_demo_only
+      POSTGRES_DB: billing_lab
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U billing_lab -d billing_lab"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  checks:
+    image: maven:3.9-eclipse-temurin-17
+    depends_on:
+      db:
+        condition: service_healthy
+    working_dir: /lab
+    environment:
+      BILLING_TEST_URL: jdbc:postgresql://db:5432/billing_lab
+      BILLING_TEST_USER: billing_lab
+      BILLING_TEST_PASSWORD: local_demo_only
+    volumes:
+      - ./pom.xml:/lab/pom.xml:ro
+      - ./src:/lab/src:ro
+      - ./db:/lab/db:ro
+      - maven-cache:/root/.m2
+    command: ["mvn", "-q", "test"]
+volumes:
+  maven-cache:
