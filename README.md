@@ -12,9 +12,26 @@ bash run.sh demo
 bash run.sh test
 ```
 
-Windows 或 IDEA 用户可按 Maven 项目打开，选择 JDK 17，直接运行 [Demo.main](src/main/java/io/github/xhjiang/billing/Demo.java) 和 [BillingChecks.main](src/test/java/io/github/xhjiang/billing/BillingChecks.java)。安装 Maven 后也可以用 `mvn test`。第十三节提供独立的 PostgreSQL 并发实验。
+Windows 或 IDEA 用户可按 Maven 项目打开，选择 JDK 17，直接运行 [BillingDemo.main](src/main/java/io/github/xhjiang/billing/demo/BillingDemo.java) 和 [BillingChecks.main](src/test/java/io/github/xhjiang/billing/scenario/BillingChecks.java)。安装 Maven 后也可以用 `mvn test`。第十三节提供独立的 PostgreSQL 并发实验。
 
 本项目按 [ai-panel 0.9.0](https://github.com/ai-dashboad/ai-panel/tree/4d6ffd415f00504352133b5a89a7168929a90bbf) 的聊天计费模块移植，参考[博客原文](https://www.cnblogs.com/fengqingyangNo1/p/24022897)。保留了原项目的计价、预扣、延期结算等规则，在 Java 版中增加业务幂等、价格快照和状态冲突回滚。上游协议解析、鉴权、限流、管理后台与模型部署留在模块外。所有示例价格、请求与用量均为模拟值。原项目许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 从哪里开始读代码
+
+计费是一个独立的业务域。项目使用单个 Maven 模块，根包为 `io.github.xhjiang.billing`。从 [BillingDemo](src/main/java/io/github/xhjiang/billing/demo/BillingDemo.java) 的一笔请求入手，先跟踪额度变化，再切换到账本实现查看锁与事务。
+
+| 包 | 职责 | 关键入口 |
+|---|---|---|
+| `domain.model` | 确认账户可用额度、冻结状态和结算金额 | [BillingAccount](src/main/java/io/github/xhjiang/billing/domain/model/BillingAccount.java)、[BalanceHold](src/main/java/io/github/xhjiang/billing/domain/model/BalanceHold.java)、[Settlement](src/main/java/io/github/xhjiang/billing/domain/model/Settlement.java) |
+| `domain.pricing` | 拆分用量、估算预扣和计算峰谷价 | [TokenUsage](src/main/java/io/github/xhjiang/billing/domain/pricing/TokenUsage.java)、[PricingPlan](src/main/java/io/github/xhjiang/billing/domain/pricing/PricingPlan.java)、[PeakSchedule](src/main/java/io/github/xhjiang/billing/domain/pricing/PeakSchedule.java) |
+| `application.service` | 编排模型调用和两个独立的账户事务 | [ModelGateway](src/main/java/io/github/xhjiang/billing/application/service/ModelGateway.java)、[BillingService](src/main/java/io/github/xhjiang/billing/application/service/BillingService.java) |
+| `application.command`、`application.result` | 定义一次结算的输入、实际生效标记和网关回执 | [SettlementCommand](src/main/java/io/github/xhjiang/billing/application/command/SettlementCommand.java)、[BillingOperationResult](src/main/java/io/github/xhjiang/billing/application/result/BillingOperationResult.java)、[BillingReceipt](src/main/java/io/github/xhjiang/billing/application/result/BillingReceipt.java) |
+| `application.port` | 定义模型调用与账本的操作契约 | [ModelProvider](src/main/java/io/github/xhjiang/billing/application/port/ModelProvider.java)、[Ledger](src/main/java/io/github/xhjiang/billing/application/port/Ledger.java)、[LedgerTransaction](src/main/java/io/github/xhjiang/billing/application/port/LedgerTransaction.java) |
+| `infrastructure.memory`、`infrastructure.postgres` | 通过副本提交或数据库事务实现相同的账户操作 | [MemoryLedger](src/main/java/io/github/xhjiang/billing/infrastructure/memory/MemoryLedger.java)、[PostgresLedger](src/main/java/io/github/xhjiang/billing/infrastructure/postgres/PostgresLedger.java) |
+
+账户是写操作的一致性边界。每次 `Ledger.withAccount` 先锁定一个用户，按需加载冻结记录和在途冻结合计。领域对象只处理传入的业务数据。一次结算生成 `Settlement`，其中包含更新后的冻结和账单，账本将两者和账户变更一起提交。
+
+**从旧版迁移**　原先的 `Ledger.Request`、`Ledger.Hold`、`Pricing.Plan`、`Pricing.Usage` 已拆成独立类型。调用方需要更新 import，并把原先的五个结算参数封装成 `SettlementCommand`。数据库表结构和原有计价规则保持不变。
 
 ## 一、先明确业务场景
 
@@ -49,7 +66,7 @@ Content-Type: application/json
 | 账户 | userId = 1001，余额 1.00 元，累计消费 0 |
 | 价格 | 每千 Token 输入 0.10 元，输出 0.30 元，缓存读取 0.02 元 |
 | 倍率 | 模型组 1，账户 1 |
-| 请求长度 | Demo 通过填充模拟历史上下文，固定为 2997 UTF-8 字节。上面的简化 JSON 只是示意 |
+| 请求长度 | BillingDemo 通过填充模拟历史上下文，固定为 2997 UTF-8 字节。上面的简化 JSON 只是示意 |
 | 最大输出 | 1000 Token，假设已经通过模型能力检查 |
 
 ## 二、整体业务流程
@@ -88,12 +105,12 @@ sequenceDiagram
 
 | Go 源码 | Java 实现 | 观察点 |
 | --- | --- | --- |
-| [serveLLM 与 run](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/llm.go#L176) | [ModelGateway.execute](src/main/java/io/github/xhjiang/billing/ModelGateway.java) | 多次尝试是否复用同一个 requestId |
-| [placeHold](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/limits.go#L174) · [HoldAmount](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/billing/service/hold.go#L169) | [Pricing.Plan.estimate](src/main/java/io/github/xhjiang/billing/Pricing.java) | 价格单位、预估字节数、最大输出 |
-| [HoldBalance](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/billing/service/hold.go#L230) | [BillingService.reserve](src/main/java/io/github/xhjiang/billing/BillingService.java) | 锁内先查重，再算可用余额 |
-| [finishStream](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/stream.go#L145) · [finalUsage](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/llm.go#L724) | [Pricing.Usage.finish](src/main/java/io/github/xhjiang/billing/Pricing.java) | 提交响应后遇到中断，是否能拿到完整用量 |
-| [EstimateCostDetailed](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/billing/service/billing.go#L335) | [Pricing.Plan.basis](src/main/java/io/github/xhjiang/billing/Pricing.java) | 不同 Token 的价格 |
-| [SettleHold](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/billing/service/hold.go#L314) | [BillingService.settle](src/main/java/io/github/xhjiang/billing/BillingService.java) · [PostgresLedger](src/main/java/io/github/xhjiang/billing/PostgresLedger.java) | 应收、实扣、成本和未收差额 |
+| [serveLLM 与 run](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/llm.go#L176) | [ModelGateway.execute](src/main/java/io/github/xhjiang/billing/application/service/ModelGateway.java) | 多次尝试是否复用同一个 requestId |
+| [placeHold](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/limits.go#L174) · [HoldAmount](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/billing/service/hold.go#L169) | [PricingPlan.estimate](src/main/java/io/github/xhjiang/billing/domain/pricing/PricingPlan.java) | 价格单位、预估字节数、最大输出 |
+| [HoldBalance](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/billing/service/hold.go#L230) | [BillingService.reserve](src/main/java/io/github/xhjiang/billing/application/service/BillingService.java) | 锁内先查重，再算可用余额 |
+| [finishStream](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/stream.go#L145) · [finalUsage](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/llm.go#L724) | [TokenUsage.finish](src/main/java/io/github/xhjiang/billing/domain/pricing/TokenUsage.java) | 提交响应后遇到中断，是否能拿到完整用量 |
+| [EstimateCostDetailed](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/billing/service/billing.go#L335) | [PricingPlan.basis](src/main/java/io/github/xhjiang/billing/domain/pricing/PricingPlan.java) | 不同 Token 的价格 |
+| [SettleHold](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/billing/service/hold.go#L314) | [BillingService.settle](src/main/java/io/github/xhjiang/billing/application/service/BillingService.java) · [PostgresLedger](src/main/java/io/github/xhjiang/billing/infrastructure/postgres/PostgresLedger.java) | 应收、实扣、成本和未收差额 |
 
 ## 三、数据库表与字段
 
@@ -152,12 +169,12 @@ stateDiagram-v2
 Java 入口接收已经验证过的身份和已裁剪的输出上限。调用方只能从可信配置生成价格，不能直接接受请求方指定的余额、用户号或单价。
 
 ```java
-Request request = Request.fromBody(
+BillingRequest request = BillingRequest.fromBody(
         1001L, "key001", "task-42-turn-1", "chat-demo", body, 1000);
-Receipt result = gateway.execute(request, plan, providers);
+BillingReceipt result = gateway.execute(request, plan, providers);
 ```
 
-[Request.fromBody](src/main/java/io/github/xhjiang/billing/Ledger.java) 计算原始 UTF-8 长度和摘要，账本不保留请求正文。若相同 callId 对应不同请求体、模型、Key 或输出上限，Java 版会拒绝。即使仅改变 JSON 字段顺序，摘要也会变化，所以客户端重试时应复用原请求体。
+[BillingRequest.fromBody](src/main/java/io/github/xhjiang/billing/domain/model/BillingRequest.java) 计算原始 UTF-8 长度和摘要，账本不保留请求正文。若相同 callId 对应不同请求体、模型、Key 或输出上限，Java 版会拒绝。即使仅改变 JSON 字段顺序，摘要也会变化，所以客户端重试时应复用原请求体。
 
 ## 五、第二阶段，预估本次请求费用
 
@@ -176,7 +193,7 @@ if (peakEnabled) {
 BigDecimal basis = price(inPrice, prompt).add(price(outPrice, maxOutput));
 ```
 
-[Pricing.Plan.estimate](src/main/java/io/github/xhjiang/billing/Pricing.java) 对估算费用再乘以分组倍率和用户倍率，保留原项目的最低预扣值 0.000001。示例中 `2997 / 3 + 1 = 1000`，普通输入价最高，输出预算为 1000。
+[PricingPlan.estimate](src/main/java/io/github/xhjiang/billing/domain/pricing/PricingPlan.java) 对估算费用再乘以分组倍率和用户倍率，保留原项目的最低预扣值 0.000001。示例中 `2997 / 3 + 1 = 1000`，普通输入价最高，输出预算为 1000。
 
 | 项目 | 计算 | 金额 |
 | --- | --- | ---: |
@@ -190,7 +207,7 @@ BigDecimal basis = price(inPrice, prompt).add(price(outPrice, maxOutput));
 
 如果 A、B、C 都在写入前读到余额 1.00、在途冻结 0，分别预扣 0.40，三次检查都能通过，合计就冻结了 1.20。三个请求的 ID 各不相同，唯一索引也拦不住。
 
-要让同一账户的所有写入方遵守相同的顺序。以下 SQL 来自 [PostgresLedger.JdbcTx](src/main/java/io/github/xhjiang/billing/PostgresLedger.java)，问号是 JDBC 占位符。三条查询和新增冻结记录使用同一连接、同一事务。
+要让同一账户的所有写入方遵守相同的顺序。以下 SQL 来自 [JdbcLedgerTransaction](src/main/java/io/github/xhjiang/billing/infrastructure/postgres/JdbcLedgerTransaction.java)，问号是 JDBC 占位符。三条查询和新增冻结记录使用同一连接、同一事务。
 
 ```sql
 -- 1. 先锁住稳定存在的账户行，即使该用户从来没有冻结记录，也有一行可锁。
@@ -206,17 +223,12 @@ SELECT COALESCE(SUM(amount),0) FROM t_balance_hold
 WHERE user_id=? AND status='open';
 ```
 
-[BillingService.reserve](src/main/java/io/github/xhjiang/billing/BillingService.java) 在事务中执行以下判断。已有 callId 的分支在这段代码之前返回。
+[BillingService.reserve](src/main/java/io/github/xhjiang/billing/application/service/BillingService.java) 在事务中调用 [BillingAccount.reserve](src/main/java/io/github/xhjiang/billing/domain/model/BillingAccount.java) 校验额度并创建冻结。已有 callId 的分支在这段代码之前返回。
 
 ```java
-Account account = tx.account();
-BigDecimal amount = plan.estimate(req.bodyBytes(), req.maxOutput(), account.rate());
-BigDecimal available = account.balance().subtract(tx.openExcept(null));
-if (available.compareTo(amount) < 0) throw new InsufficientQuota();
-
-Hold hold = new Hold(id, req, plan, account.rate(), amount,
-        Status.OPEN, ZERO, ZERO, clock.instant(), null);
-tx.insert(hold);
+BalanceHold hold = tx.account().reserve(
+        requestId, request, plan, tx.totalOpenHolds(), clock.instant());
+tx.insertHold(hold);
 ```
 
 假设获得账户锁的顺序是 A、B、C。锁只覆盖预扣事务，A 开始推理之后 B 就可以申请预扣。
@@ -225,7 +237,7 @@ tx.insert(hold);
 | --- | ---: | ---: | ---: | --- | ---: |
 | A | 1.00 | 0.00 | 1.00 | 新增 A，冻结 0.40 | 0.40 |
 | B | 1.00 | 0.40 | 0.60 | 新增 B，冻结 0.40 | 0.80 |
-| C | 1.00 | 0.80 | 0.20 | 抛出 InsufficientQuota | 0.80 |
+| C | 1.00 | 0.80 | 0.20 | 抛出 InsufficientQuotaException | 0.80 |
 
 **为什么锁账户后再单独查一次合计？** PostgreSQL 的 [READ COMMITTED](https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED) 每条语句取得新的快照。B 等锁的那条语句可能在 A 提交前就开始了。等它得到锁，再发起的合计查询就能看见 A 已提交的冻结。把合计塞进最初那条等锁语句的子查询，会破坏这里依赖的可见性。使用其他数据库或隔离级别时，需要重新验证读到的版本。
 
@@ -237,20 +249,20 @@ tx.insert(hold);
 
 | 实现 | 互斥方式 | 能保护的范围 |
 | --- | --- | --- |
-| [MemoryLedger](src/main/java/io/github/xhjiang/billing/MemoryLedger.java) | 每个用户对象一把 synchronized 锁，写副本后再替换 | 同一 JVM 内共享同一个账本实例的线程 |
-| [PostgresLedger](src/main/java/io/github/xhjiang/billing/PostgresLedger.java) | 先锁账户行，再锁指定冻结行 | 连接同一主库并遵循相同锁顺序的服务实例 |
+| [MemoryLedger](src/main/java/io/github/xhjiang/billing/infrastructure/memory/MemoryLedger.java) | 每个用户对象一把 synchronized 锁，写副本后再替换 | 同一 JVM 内共享同一个账本实例的线程 |
+| [PostgresLedger](src/main/java/io/github/xhjiang/billing/infrastructure/postgres/PostgresLedger.java) | 先锁账户行，再锁指定冻结行 | 连接同一主库并遵循相同锁顺序的服务实例 |
 
 JDBC 版本仅对序列化失败 `40001` 和死锁 `40P01` 做有限退避，包含首次在内最多尝试 8 次。若网络中断导致提交结果未知，先按原幂等键查询。事务重试中绝不能夹带模型调用。
 
 ## 七、第四阶段，调用上游大模型
 
-预扣事务提交后，才进入 [ModelGateway.execute](src/main/java/io/github/xhjiang/billing/ModelGateway.java) 的供应商循环。假设模型用了 30 秒生成答案，其他请求在这段时间里仍能读到该笔冻结，并继续使用剩余额度。
+预扣事务提交后，才进入 [ModelGateway.execute](src/main/java/io/github/xhjiang/billing/application/service/ModelGateway.java) 的供应商循环。假设模型用了 30 秒生成答案，其他请求在这段时间里仍能读到该笔冻结，并继续使用剩余额度。
 
 ```java
-List<Provider> providers = List.of(
-        id -> new Attempt("mock-a", Outcome.RETRY_BEFORE_COMMIT, EMPTY, 0),
-        id -> new Attempt("mock-b", Outcome.COMPLETE, ACTUAL, 800));
-Receipt result = gateway.execute(sample(1002, "turn-1"), PLAN, providers);
+List<ModelProvider> providers = List.of(
+        id -> new ProviderAttempt("mock-a", ProviderOutcome.RETRY_BEFORE_COMMIT, EMPTY, 0),
+        id -> new ProviderAttempt("mock-b", ProviderOutcome.COMPLETE, ACTUAL, 800));
+BillingReceipt result = gateway.execute(sample(1002, "turn-1"), PLAN, providers);
 ```
 
 示例中的两次尝试共享同一个 requestId。第一个供应商在交付内容前限流，适配器确认无用量。第二个供应商成功，账单的 provider_code 记录 mock-b。重发 turn-1 时，网关返回上次的计费回执，新增的供应商调用次数为 0。
@@ -263,7 +275,7 @@ Receipt result = gateway.execute(sample(1002, "turn-1"), PLAN, providers);
 | 已交付部分内容后断开 | INTERRUPTED | 用已有数据结算，停止切换 |
 | 超时且供应商是否执行不明 | 抛出异常 | 保留冻结，等待核对 |
 
-流式响应里已经交付的函数调用可能触发下单或发送通知。即使部分输出还没有最终 usage，也不能直接从头重放。可对照原项目的 [候选切换](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/llm.go#L309) 和 [流式收尾](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/stream.go#L145)。Java 版用 Provider 接口模拟这些结果，接入真实模型时由协议适配器解析 JSON 和 SSE 事件。
+流式响应里已经交付的函数调用可能触发下单或发送通知。即使部分输出还没有最终 usage，也不能直接从头重放。可对照原项目的 [候选切换](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/llm.go#L309) 和 [流式收尾](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/stream.go#L145)。Java 版用 ModelProvider 接口模拟这些结果，接入真实模型时由协议适配器解析 JSON 和 SSE 事件。
 
 ## 八、第五阶段，获取实际 Token 并计费
 
@@ -279,10 +291,10 @@ Receipt result = gateway.execute(sample(1002, "turn-1"), PLAN, providers);
 }
 ```
 
-这里 1000 个输入 Token 已经包含缓存命中的 400 个。[原项目的 OpenAI 解析](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/openai_chat.go#L264) 和 [Usage.chat](src/main/java/io/github/xhjiang/billing/Pricing.java) 都要先拆出普通输入。
+这里 1000 个输入 Token 已经包含缓存命中的 400 个。[原项目的 OpenAI 解析](https://github.com/ai-dashboad/ai-panel/blob/4d6ffd415f00504352133b5a89a7168929a90bbf/backend/app/dispatch/service/openai_chat.go#L264) 和 [TokenUsage.chat](src/main/java/io/github/xhjiang/billing/domain/pricing/TokenUsage.java) 都要先拆出普通输入。
 
 ```java
-Usage usage = Usage.chat(1000, 400, 200);
+TokenUsage usage = TokenUsage.chat(1000, 400, 200);
 // input=600, output=200, cacheRead=400, cacheWrite=0
 BigDecimal basis = plan.basis(usage, completedAt);
 BigDecimal target = plan.target(basis, account.rate());
@@ -299,7 +311,7 @@ BigDecimal target = plan.target(basis, account.rate());
 
 ### 多种模型如何共用一套价格计算
 
-当供应商分别给出普通输入、缓存读、缓存写，例如 Anthropic 的分列口径，适配器将互不重叠的四类用量直接传给 `new Usage(普通输入, 输出, 缓存读, 缓存写, false)`。重复减去缓存会低估用量。
+当供应商分别给出普通输入、缓存读、缓存写，例如 Anthropic 的分列口径，适配器将互不重叠的四类用量直接传给 `new TokenUsage(普通输入, 输出, 缓存读, 缓存写, false)`。重复减去缓存会低估用量。
 
 Java 版在创建冻结时保存价格表、分组倍率和账户倍率。启用峰谷价后，按调用完成时间选择价格，上海时间周一至周五 09:00–12:00 和 14:00–18:00 为高峰，结束时刻不包含在内。低峰价为 0 时回退到普通价，缓存价为 0 时按对应时段的输入价计费。有用量且所有分项合计为零时，基础费用取 0.000001。
 
@@ -307,7 +319,7 @@ Java 版在创建冻结时保存价格表、分组倍率和账户倍率。启用
 
 ## 九、第六阶段，实际费用结算
 
-[BillingService.settle](src/main/java/io/github/xhjiang/billing/BillingService.java) 在第二个短事务里先锁账户，通过 userId 和 requestId 读取冻结行。已经 settled 或 released 的请求直接返回。对于 open 或 expired 的请求，需要计算**本次最多能动用多少钱**。
+[BillingService.settle](src/main/java/io/github/xhjiang/billing/application/service/BillingService.java) 在第二个短事务里先锁账户，通过 userId 和 requestId 读取冻结行。已经 settled 或 released 的请求直接返回。对于 open 或 expired 的请求，需要计算**本次最多能动用多少钱**。
 
 ```sql
 -- 当前请求自己的冻结也可以用于结算，只保护其他请求的在途额度。
@@ -317,16 +329,14 @@ WHERE user_id=? AND status='open' AND request_id<>?;
 ```
 
 ```java
-BigDecimal basis = h.plan().basis(usage, completedAt);
-BigDecimal target = h.plan().target(basis, h.rate());
-BigDecimal spendable = tx.account().balance().subtract(tx.openExcept(id)).max(ZERO);
-BigDecimal charged = target.min(spendable);
-Hold settled = h.close(Status.SETTLED, charged, target.subtract(charged), clock.instant());
-tx.post(settled, new Bill(provider, usage, basis, charged));
-tx.change(h, settled);
+BigDecimal otherHolds = tx.sumOpenHoldsExcluding(hold.requestId());
+Settlement settlement = hold.settle(
+        command.provider(), command.usage(), command.completedAt(),
+        tx.account(), otherHolds, clock.instant());
+tx.recordSettlement(hold, settlement);
 ```
 
-如果一个账户正好只有 0.40 元，唯一一笔冻结也是 0.40 元，直接减去全部冻结会得到可动用额度 0。排除本次请求后，可动用额度才是 0.40。实际费用高于原预估时，还可以使用未冻结的余额。
+[BalanceHold.settle](src/main/java/io/github/xhjiang/billing/domain/model/BalanceHold.java) 使用冻结时的价格与倍率，再由账户扣除其他冻结得到可动用额度。如果一个账户正好只有 0.40 元，唯一一笔冻结也是 0.40 元，直接减去全部冻结会得到可动用额度 0。排除本次请求后，可动用额度才是 0.40。实际费用高于原预估时，还可以使用未冻结的余额。
 
 ### 五张表在一个事务里如何变化
 
@@ -340,7 +350,7 @@ tx.change(h, settled);
 | 4 | t_quota_ledger | 仅在差额大于 0 时插入 overage，本例无新增 |
 | 5 | t_balance_hold | 校验旧状态并更新为 settled，写入 charged、overage、settled_at |
 
-最后的条件更新如下。每条预期写一行的语句都由 [updateOne](src/main/java/io/github/xhjiang/billing/PostgresLedger.java) 检查影响行数，失败将回滚整笔事务。
+最后的条件更新如下。每条预期写一行的语句都由 [updateOne](src/main/java/io/github/xhjiang/billing/infrastructure/postgres/JdbcLedgerTransaction.java) 检查影响行数，失败将回滚整笔事务。
 
 ```sql
 UPDATE t_balance_hold
@@ -348,7 +358,7 @@ SET status=?, charged=?, overage=?, settled_at=?
 WHERE user_id=? AND request_id=? AND status=?;
 ```
 
-### 跟着 Demo 算余额
+### 跟着 BillingDemo 算余额
 
 | 用户 1001 的事件 | 账面余额 | 在途冻结 | 可用余额 | 已有账单 |
 | --- | ---: | ---: | ---: | ---: |
@@ -385,10 +395,10 @@ WHERE user_id=? AND request_id=? AND status=?;
 
 ```java
 // 反例。两个线程在这里都读到了 OPEN。
-Hold old = findByRequestId(id);
+BalanceHold old = findByRequestId(id);
 return ledger.withAccount(old.request().userId(), tx -> {
     // 线程可能已经等了很久。数据库加锁不会修改 Java 堆里的 old。
-    if (old.status() == Status.OPEN) {
+    if (old.status() == HoldStatus.OPEN) {
         chargeTen(tx, old);
     }
     return null;
@@ -422,7 +432,7 @@ sequenceDiagram
     T2->>DB: 直接提交，未新增任何扣款
 ```
 
-[Java 代码](src/main/java/io/github/xhjiang/billing/BillingService.java) 中同一冻结的重复结算返回 `Change(existing, false)`。重复通知携带新用量时也不会改写首笔账单。若后续拿到了更可靠的用量，应单独核对和调账。
+[Java 代码](src/main/java/io/github/xhjiang/billing/application/service/BillingService.java) 中同一冻结的重复结算返回 `BillingOperationResult(hold, false)`。重复通知携带新用量时也不会改写首笔账单。若后续拿到了更可靠的用量，应单独核对和调账。
 
 ### 幂等边界到底在哪里
 
@@ -442,7 +452,7 @@ Java 版让 Agent 为每一轮调用生成稳定的 callId。第一次请求返�
 
 ### 流中断时，上游没有返回最终 usage
 
-[Usage.finish](src/main/java/io/github/xhjiang/billing/Pricing.java) 使用请求体和已经输出的字节数补估缺失用量。断流时输出取已报告值和估算值中较大者。若估算改变了数字，账单会标记 `usage_estimated = true`。下面是测试 streamCut 里的实际计算。
+[TokenUsage.finish](src/main/java/io/github/xhjiang/billing/domain/pricing/TokenUsage.java) 使用请求体和已经输出的字节数补估缺失用量。断流时输出取已报告值和估算值中较大者。若估算改变了数字，账单会标记 `usage_estimated = true`。下面是测试 streamCut 里的实际计算。
 
 | 项目 | 数值 |
 | --- | ---: |
@@ -454,7 +464,7 @@ Java 版让 Agent 为每一轮调用生成稳定的 callId。第一次请求返�
 
 ### 上游实际费用超过预扣
 
-另开一个账户，余额仍为 1 元，A、B 各占用 0.40 元。测试 overage 故意让 A 的实际输入远超预估，使用 `Usage.chat(6000, 0, 1000)`。
+另开一个账户，余额仍为 1 元，A、B 各占用 0.40 元。测试 overage 故意让 A 的实际输入远超预估，使用 `TokenUsage.chat(6000, 0, 1000)`。
 
 | 计算 | 结果 |
 | --- | ---: |
@@ -502,7 +512,7 @@ Java 版提供三个操作，由外部任务决定何时执行。模块没有内
 | 热点用户和共享成本池 | 账户行串行，池内单行原子累加 | 监控锁等待、活跃冻结数和事务时长。压测后再决定是否维护冻结合计、拆分成本池 |
 | 成本核对 | [四条对账 SQL](db/reconcile.sql) | 核对供应商明细、估算比例、未收差额、持久化失败和异常重试次数 |
 
-接入 Spring Boot 时，可以把 [PostgresLedger](src/main/java/io/github/xhjiang/billing/PostgresLedger.java) 的连接工厂替换为 `dataSource::getConnection`。当前实现自己控制提交与回滚。若改为 Spring 管理事务，将预扣和结算分别放入短事务方法，统一使用受 Spring 管理的连接。避免给整个网关入口加上覆盖模型推理的长事务。
+接入 Spring Boot 时，可以把 [PostgresLedger](src/main/java/io/github/xhjiang/billing/infrastructure/postgres/PostgresLedger.java) 的连接工厂替换为 `dataSource::getConnection`。当前实现自己控制提交与回滚。若改为 Spring 管理事务，将预扣和结算分别放入短事务方法，统一使用受 Spring 管理的连接。避免给整个网关入口加上覆盖模型推理的长事务。
 
 ## 十三、Java 并发测试，怎么验证真的只扣一次
 
@@ -513,7 +523,14 @@ bash run.sh demo
 bash run.sh test
 ```
 
-[BillingChecks.java](src/test/java/io/github/xhjiang/billing/BillingChecks.java) 中的 12 组断言对两种账本复用。默认走 MemoryLedger，配置 PostgreSQL 后再以独立 JDBC 连接执行同一组测试。
+[LedgerContractTest](src/test/java/io/github/xhjiang/billing/contract/LedgerContractTest.java) 在 JUnit 5 中逐例运行 12 组共享场景。未设置 `BILLING_TEST_URL` 时 Maven 运行 12 组内存测试和 6 项领域与重试测试，跳过 12 组 PostgreSQL 测试。配置专用测试库后会执行全部 30 项。报告在 `target/surefire-reports/`。
+
+```bash
+mvn clean test
+mvn -Dtest=MemoryLedgerTest#repeatedDelivery test
+```
+
+纯 JDK 入口 [BillingChecks](src/test/java/io/github/xhjiang/billing/scenario/BillingChecks.java) 和 JUnit 共用[计价场景](src/test/java/io/github/xhjiang/billing/scenario/PricingScenarios.java)、[账本场景](src/test/java/io/github/xhjiang/billing/scenario/LedgerScenarios.java)与[网关场景](src/test/java/io/github/xhjiang/billing/scenario/GatewayScenarios.java)。`bash run.sh test` 默认运行 12 组内存场景。若设置了数据库变量，还需要在 `CLASSPATH` 中提供 PostgreSQL JDBC 驱动。
 
 | 测试方法 | 场景 | 关键断言 |
 | --- | --- | --- |
@@ -539,7 +556,7 @@ docker compose up --abort-on-container-exit --exit-code-from checks
 docker compose down
 ```
 
-[compose.yaml](compose.yaml) 启动临时 PostgreSQL 17 实验库，自动执行 [schema.sql](db/schema.sql)，通过 Maven 在 JDK 17 中运行测试。数据库不向宿主机发布端口，数据位于临时内存文件系统中，停止容器后清空。成功时应能看到两组“全部通过，共 12 组”和“PostgreSQL 全库对账通过”。
+[compose.yaml](compose.yaml) 启动临时 PostgreSQL 17 实验库，自动执行 [schema.sql](db/schema.sql)，通过 Maven 在 JDK 17 中运行测试。数据库不向宿主机发布端口，数据位于临时内存文件系统中，停止容器后清空。成功时应能看到“PostgreSQL 全库对账通过”，且 checks 容器以状态码 0 退出。
 
 也可创建独立空白实验库，先执行建表脚本，设置 `BILLING_TEST_URL`、`BILLING_TEST_USER` 和 `BILLING_TEST_PASSWORD`，再运行 `mvn test`。测试会创建账户、冻结和消费记录并检查全库，请使用专用测试库。
 
@@ -547,4 +564,4 @@ docker compose down
 
 [reconcile.sql](db/reconcile.sql) 中四条查询都应返回零行。第一条找出状态与账单、差额流水不匹配的请求。第二条检查在途冻结是否超过余额。第三条比较累计消费和用户账单之和。第四条核对共享成本池与全部账单基础成本之和。
 
-建议在 IDEA 的 repeatedDelivery 里先观察 `applied`，再看 `tx.byRequest` 读取的状态，最后检查 `snapshot`。即使把调用次数从 32 改为更多次，真正需要保持的条件仍然是同一笔调用只产生一张账单，到账金额与账单相符，剩余余额可以解释每一笔在途冻结。
+建议在 IDEA 的 repeatedDelivery 里先观察 `applied`，再看 `tx.findByRequestId` 读取的状态，最后检查 `snapshot`。即使把调用次数从 32 改为更多次，真正需要保持的条件仍然是同一笔调用只产生一张账单，到账金额与账单相符，剩余余额可以解释每一笔在途冻结。

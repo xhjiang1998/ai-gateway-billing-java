@@ -2,13 +2,18 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 case "${1:-demo}" in
-  demo) entry=Demo ;;
-  test) entry=BillingChecks ;;
+  demo) entry=demo.BillingDemo ;;
+  test) entry=scenario.BillingChecks ;;
   *) echo 'Usage: bash run.sh [demo|test]' >&2; exit 2 ;;
 esac
 build="$(mktemp -d)"
 trap 'rm -rf "$build"' EXIT
-find src/main/java src/test/java -name '*.java' | sort > "$build/sources"
+sources=(src/main/java)
+if [[ "$entry" == scenario.BillingChecks ]]; then
+  tests=src/test/java/io/github/xhjiang/billing
+  sources+=("$tests/scenario" "$tests/support")
+fi
+find "${sources[@]}" -name '*.java' | sort > "$build/sources"
 if command -v javac >/dev/null 2>&1; then
   javac -encoding UTF-8 --release 17 -Xlint:all -d "$build" @"$build/sources"
 else
